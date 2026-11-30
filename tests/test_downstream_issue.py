@@ -122,6 +122,9 @@ class TestDownstreamIssue(unittest.TestCase):
         self.mock_today = MagicMock()
         self.mock_today.strftime.return_value = "mock_today"
 
+        # Mock jira.client.JIRA
+        self.mock_client = MagicMock()
+
     @mock.patch("jira.client.JIRA")
     def test_get_jira_client_not_issue(self, mock_client):
         """
@@ -360,26 +363,34 @@ class TestDownstreamIssue(unittest.TestCase):
             if x["expected"]:
                 self.assertEqual(d.jira_cache[self.mock_issue.url], x["expected"].key)
 
+    @mock.patch(PATH + "_backfill_global_id")
+    @mock.patch(PATH + "_query_jira_by_global_id")
     @mock.patch(PATH + "execute_snowflake_query")
-    def test_get_existing_jira_issue_keys(self, mock_snowflake):
+    def test_get_existing_jira_issue_keys(
+        self, mock_snowflake, mock_global_id, mock_backfill
+    ):
         scenarios = (
             {
                 "jira_cache": {self.mock_issue.url: "issue_key"},
+                "global_id": (),
                 "snowflake": (),
                 "expected": ("issue_key",),
             },
             {
                 "jira_cache": {},
+                "global_id": (),
                 "snowflake": (),
                 "expected": (),
             },
             {
                 "jira_cache": {},
+                "global_id": (),
                 "snowflake": (("issue_key",),),
                 "expected": ("issue_key",),
             },
             {
                 "jira_cache": {},
+                "global_id": (),
                 "snowflake": (
                     ("issue_key_1",),
                     ("issue_key_2",),
@@ -387,13 +398,246 @@ class TestDownstreamIssue(unittest.TestCase):
                 ),
                 "expected": ("issue_key_1", "issue_key_2", "issue_key_3"),
             },
+            {
+                # The globalId tier answers without touching Snowflake.
+                "jira_cache": {},
+                "global_id": ("issue_key",),
+                "snowflake": (("wrong_key",),),
+                "expected": ("issue_key",),
+            },
         )
 
         for x in scenarios:
             d.jira_cache = x["jira_cache"]
+            mock_global_id.return_value = x["global_id"]
             mock_snowflake.return_value = x["snowflake"]
-            result = d._get_existing_jira_issue_keys(self.mock_issue)
+            result = d._get_existing_jira_issue_keys(
+                self.mock_client, self.mock_issue, self.mock_config
+            )
             self.assertEqual(result, x["expected"])
+
+    @mock.patch(PATH + "_backfill_global_id")
+    @mock.patch(PATH + "_query_jira_by_global_id")
+    @mock.patch(PATH + "execute_snowflake_query")
+    def test_get_existing_jira_issue_keys_tier_ordering(
+        self, mock_snowflake, mock_global_id, mock_backfill
+    ):
+        """A cache hit short-circuits; a globalId hit skips Snowflake."""
+        # Cache hit: neither of the remote tiers is consulted.
+        d.jira_cache = {self.mock_issue.url: "cached_key"}
+        d._get_existing_jira_issue_keys(
+            self.mock_client, self.mock_issue, self.mock_config
+        )
+        mock_global_id.assert_not_called()
+        mock_snowflake.assert_not_called()
+
+        # globalId hit: Snowflake is not consulted and nothing is backfilled.
+        d.jira_cache = {}
+        mock_global_id.return_value = ("live_key",)
+        d._get_existing_jira_issue_keys(
+            self.mock_client, self.mock_issue, self.mock_config
+        )
+        mock_snowflake.assert_not_called()
+        mock_backfill.assert_not_called()
+
+    @mock.patch(PATH + "_backfill_global_id")
+    @mock.patch(PATH + "_query_jira_by_global_id")
+    @mock.patch(PATH + "execute_snowflake_query")
+    def test_get_existing_jira_issue_keys_backfills(
+        self, mock_snowflake, mock_global_id, mock_backfill
+    ):
+        """Falling through to Snowflake lazily migrates the globalId."""
+        d.jira_cache = {}
+        mock_global_id.return_value = ()
+        mock_snowflake.return_value = (("issue_key",),)
+
+        result = d._get_existing_jira_issue_keys(
+            self.mock_client, self.mock_issue, self.mock_config
+        )
+
+        self.assertEqual(result, ("issue_key",))
+        mock_backfill.assert_called_once_with(
+            self.mock_client, self.mock_issue, ("issue_key",), self.mock_config
+        )
+
+    @mock.patch(PATH + "_backfill_global_id")
+    @mock.patch(PATH + "_query_jira_by_global_id")
+    @mock.patch(PATH + "execute_snowflake_query")
+    def test_get_existing_jira_issue_keys_no_backfill_on_miss(
+        self, mock_snowflake, mock_global_id, mock_backfill
+    ):
+        """Nothing is backfilled when Snowflake has no match either."""
+        d.jira_cache = {}
+        mock_global_id.return_value = ()
+        mock_snowflake.return_value = ()
+
+        result = d._get_existing_jira_issue_keys(
+            self.mock_client, self.mock_issue, self.mock_config
+        )
+
+        self.assertEqual(result, ())
+        mock_backfill.assert_not_called()
+
+    @mock.patch(PATH + "validate_github_url")
+    def test_query_jira_by_global_id(self, mock_validate):
+        """The globalId JQL returns the keys of every matching issue."""
+        mock_validate.return_value = True
+        self.mock_issue.url = "https://github.com/org/repo/issues/1"
+        first, second = MagicMock(), MagicMock()
+        first.key, second.key = "KEY-1", "KEY-2"
+        self.mock_client.search_issues.return_value = [first, second]
+
+        result = d._query_jira_by_global_id(self.mock_client, self.mock_issue)
+
+        self.assertEqual(result, ("KEY-1", "KEY-2"))
+        self.mock_client.search_issues.assert_called_once_with(
+            'issue in issuesWithRemoteLinksByGlobalId("'
+            'https://github.com/org/repo/issues/1")'
+        )
+
+    @mock.patch(PATH + "validate_github_url")
+    def test_query_jira_by_global_id_invalid_url(self, mock_validate):
+        """An unparseable upstream URL never reaches Jira."""
+        mock_validate.return_value = False
+
+        result = d._query_jira_by_global_id(self.mock_client, self.mock_issue)
+
+        self.assertEqual(result, ())
+        self.mock_client.search_issues.assert_not_called()
+
+    @mock.patch(PATH + "validate_github_url")
+    def test_query_jira_by_global_id_error(self, mock_validate):
+        """A Jira failure degrades to the Snowflake tier rather than raising."""
+        mock_validate.return_value = True
+        self.mock_client.search_issues.side_effect = JIRAError("boom")
+
+        result = d._query_jira_by_global_id(self.mock_client, self.mock_issue)
+
+        self.assertEqual(result, ())
+
+    def _mock_remote_link(self, url, title, global_id=None):
+        link = MagicMock()
+        link.object.url = url
+        link.object.title = title
+        link.globalId = global_id
+        return link
+
+    def test_backfill_global_id(self):
+        """The link matching the upstream URL -- and only it -- is keyed."""
+        self.mock_issue.url = "https://github.com/org/repo/pull/5"
+        tracking = self._mock_remote_link(self.mock_issue.url, d.remote_link_title)
+        other = self._mock_remote_link(
+            "https://github.com/org/repo/pull/9", "Upstream issue"
+        )
+        self.mock_client.remote_links.return_value = [other, tracking]
+
+        d._backfill_global_id(
+            self.mock_client, self.mock_issue, ("KEY-1",), self.mock_config
+        )
+
+        tracking.update.assert_called_once_with(
+            object={"url": self.mock_issue.url, "title": d.remote_link_title},
+            globalId=self.mock_issue.url,
+        )
+        other.update.assert_not_called()
+
+    def test_backfill_global_id_preserves_title(self):
+        """
+        The backfill echoes back the link's own title, never a hard-coded one.
+
+        'object' is mandatory on the update, so a hard-coded
+        ``remote_link_title`` would retitle a cross-reference link to
+        "Upstream issue" and thereby pull it into the Snowflake query's
+        TITLE filter.
+        """
+        self.mock_issue.url = "https://github.com/org/repo/pull/5"
+        cross_ref = self._mock_remote_link(self.mock_issue.url, "Upstream PR")
+        self.mock_client.remote_links.return_value = [cross_ref]
+
+        d._backfill_global_id(
+            self.mock_client, self.mock_issue, ("KEY-1",), self.mock_config
+        )
+
+        cross_ref.update.assert_called_once_with(
+            object={"url": self.mock_issue.url, "title": "Upstream PR"},
+            globalId=self.mock_issue.url,
+        )
+
+    def test_backfill_global_id_already_set(self):
+        """A link which already carries the globalId is left alone."""
+        self.mock_issue.url = "https://github.com/org/repo/issues/1"
+        tracking = self._mock_remote_link(
+            self.mock_issue.url, d.remote_link_title, global_id=self.mock_issue.url
+        )
+        self.mock_client.remote_links.return_value = [tracking]
+
+        d._backfill_global_id(
+            self.mock_client, self.mock_issue, ("KEY-1",), self.mock_config
+        )
+
+        tracking.update.assert_not_called()
+
+    def test_backfill_global_id_respects_testing_flag(self):
+        """A dry run must not write to Jira."""
+        config = {"sync2jira": {"testing": True}}
+
+        d._backfill_global_id(self.mock_client, self.mock_issue, ("KEY-1",), config)
+
+        self.mock_client.remote_links.assert_not_called()
+
+    def test_backfill_global_id_swallows_errors(self):
+        """Backfill failures are logged, not raised: the keys are still good."""
+        self.mock_issue.url = "https://github.com/org/repo/issues/1"
+        tracking = self._mock_remote_link(self.mock_issue.url, d.remote_link_title)
+        tracking.update.side_effect = JIRAError("nope")
+        self.mock_client.remote_links.side_effect = [
+            JIRAError("unreadable"),
+            [tracking],
+        ]
+
+        # Neither the read failure (KEY-1) nor the write failure (KEY-2) escapes.
+        d._backfill_global_id(
+            self.mock_client, self.mock_issue, ("KEY-1", "KEY-2"), self.mock_config
+        )
+
+        tracking.update.assert_called_once()
+
+    def test_attach_link_sets_global_id(self):
+        """The upstream tracking link is keyed by its URL."""
+        remote_link = {
+            "url": "https://github.com/org/repo/pull/5",
+            "title": d.remote_link_title,
+        }
+
+        d.attach_link(self.mock_client, self.mock_downstream, remote_link)
+
+        self.mock_client.add_remote_link.assert_called_once_with(
+            self.mock_downstream.id,
+            remote_link,
+            globalId="https://github.com/org/repo/pull/5",
+        )
+
+    def test_attach_link_cross_reference_is_also_keyed(self):
+        """
+        An "Upstream PR" cross-reference is keyed by its URL too.
+
+        downstream_pr hangs such a link on the Jira ticket which the PR merely
+        references, so a lookup for that PR URL can return both that ticket and
+        the one created for the PR itself; `_filter_downstream_issues()` is
+        what narrows the result back down.
+        """
+        remote_link = {
+            "url": "https://github.com/org/repo/pull/5",
+            "title": "Upstream PR",
+        }
+
+        d.attach_link(self.mock_client, self.mock_downstream, remote_link)
+
+        self.mock_client.add_remote_link.assert_called_once_with(
+            self.mock_downstream.id,
+            remote_link,
+            globalId="https://github.com/org/repo/pull/5",
+        )
 
     @mock.patch(PATH + "find_username")
     @mock.patch(PATH + "check_comments_for_duplicate")
@@ -521,7 +765,9 @@ class TestDownstreamIssue(unittest.TestCase):
             "url": "http://threebean.org",
             "title": "Upstream issue",
         }
-        client_obj.add_remote_link.assert_called_once_with(downstream.id, remote)
+        client_obj.add_remote_link.assert_called_once_with(
+            downstream.id, remote, globalId="http://threebean.org"
+        )
 
     @mock.patch("Rover_Lookup.github_username_to_emails")
     @mock.patch("jira.client.JIRA")
