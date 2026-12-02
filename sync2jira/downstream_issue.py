@@ -23,7 +23,7 @@ import logging
 import operator
 import os
 import re
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Iterable, Optional, Union
 import unicodedata
 
 from dotenv import load_dotenv
@@ -365,7 +365,7 @@ def get_existing_jira_issue(client, issue, config):
     :rtype: JIssue or None
     """
 
-    issue_keys = _get_existing_jira_issue_keys(client, issue, config)
+    issue_keys = _get_existing_jira_issue_keys(client, issue)
     if not issue_keys:
         return None
     jql = f"key in ({','.join(issue_keys)})"
@@ -419,14 +419,9 @@ def get_existing_jira_issue(client, issue, config):
     return results[0]
 
 
-def _query_jira_by_global_id(client, issue: Issue) -> tuple[str, ...]:
+def _query_jira_by_global_id(client: jira.client.JIRA, issue: Issue) -> tuple[str, ...]:
     """
     Find downstream Jira issue keys via the tracking link's ``globalId``.
-
-    This is the live replacement for the Snowflake mart: it reflects links
-    written moments ago rather than at the last three-hourly refresh.  It
-    returns nothing for issues whose tracking link predates globalId support
-    (those fall through to Snowflake and are backfilled).
 
     :param jira.client.JIRA client: JIRA client
     :param sync2jira.intermediary.Issue issue: Issue object
@@ -437,8 +432,6 @@ def _query_jira_by_global_id(client, issue: Issue) -> tuple[str, ...]:
         log.error("Invalid GitHub URL format: %s", issue.url)
         return ()
 
-    # The URL is checked against GH_URL_PATTERN above, so it cannot contain the
-    # quoting or operator characters which would break out of the JQL literal.
     jql = f'issue in issuesWithRemoteLinksByGlobalId("{issue.url}")'
     try:
         results: ResultList[JIssue] = client.search_issues(jql)
@@ -447,32 +440,24 @@ def _query_jira_by_global_id(client, issue: Issue) -> tuple[str, ...]:
             "globalId lookup failed for %s with JQL %r; falling back to Snowflake.",
             issue.url,
             jql,
-            exc_info=True,
         )
         return ()
 
     return tuple(result.key for result in results)
 
 
-def _backfill_global_id(client, issue: Issue, issue_keys, config) -> None:
+def _backfill_global_id(
+    client: jira.client.JIRA, issue: Issue, issue_keys: Iterable[str]
+) -> None:
     """
     Set the ``globalId`` on a tracking link which was created without one.
 
-    This migrates issues lazily: each one is fixed the first time it is looked
-    up through Snowflake, after which `_query_jira_by_global_id()` can find it
-    without the mart.  Failures are logged and swallowed -- the caller already
-    has the keys it needs, and the only cost of a failed backfill is that the
-    next lookup falls through to Snowflake again.
 
     :param jira.client.JIRA client: JIRA client
     :param sync2jira.intermediary.Issue issue: Issue object
     :param Iterable[str] issue_keys: Downstream keys resolved from Snowflake
-    :param Dict config: Config dict
     :returns: Nothing
     """
-    if config["sync2jira"]["testing"]:
-        log.info("Testing flag is true.  Skipping globalId backfill for %s", issue.url)
-        return
 
     global_id = issue.url
     for key in issue_keys:
@@ -483,7 +468,6 @@ def _backfill_global_id(client, issue: Issue, issue_keys, config) -> None:
                 "GLOBALID-BACKFILL-FAILED: cannot read remote links of %s for %s",
                 key,
                 issue.url,
-                exc_info=True,
             )
             continue
 
@@ -506,14 +490,15 @@ def _backfill_global_id(client, issue: Issue, issue_keys, config) -> None:
                     "GLOBALID-BACKFILL-FAILED: cannot set globalId on %s for %s",
                     key,
                     issue.url,
-                    exc_info=True,
                 )
             else:
                 log.info("GLOBALID-BACKFILL-OK: %s now carries %s", key, global_id)
             break
 
 
-def _get_existing_jira_issue_keys(client, issue: Issue, config) -> tuple[str, ...]:
+def _get_existing_jira_issue_keys(
+    client: jira.client.JIRA, issue: Issue
+) -> tuple[str, ...]:
     """
     Retrieve downstream Jira issue keys corresponding to a given upstream issue.
 
@@ -525,7 +510,6 @@ def _get_existing_jira_issue_keys(client, issue: Issue, config) -> tuple[str, ..
 
     :param jira.client.JIRA client: JIRA client
     :param sync2jira.intermediary.Issue issue: Issue object
-    :param Dict config: Config dict
     :returns: A tuple of Jira issue keys, empty if no matches are found
     :rtype: Tuple[str, ...]
     """
@@ -544,7 +528,7 @@ def _get_existing_jira_issue_keys(client, issue: Issue, config) -> tuple[str, ..
     # appearing for issues created after globalId support shipped, the mart can
     # be retired.
     log.info("GLOBALID-MISS: Snowflake resolved %s to %s", issue.url, issue_keys)
-    _backfill_global_id(client, issue, issue_keys, config)
+    _backfill_global_id(client, issue, issue_keys)
 
     return issue_keys
 

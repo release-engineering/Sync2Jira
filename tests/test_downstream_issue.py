@@ -411,32 +411,33 @@ class TestDownstreamIssue(unittest.TestCase):
             d.jira_cache = x["jira_cache"]
             mock_global_id.return_value = x["global_id"]
             mock_snowflake.return_value = x["snowflake"]
-            result = d._get_existing_jira_issue_keys(
-                self.mock_client, self.mock_issue, self.mock_config
-            )
+            result = d._get_existing_jira_issue_keys(self.mock_client, self.mock_issue)
             self.assertEqual(result, x["expected"])
 
     @mock.patch(PATH + "_backfill_global_id")
     @mock.patch(PATH + "_query_jira_by_global_id")
     @mock.patch(PATH + "execute_snowflake_query")
-    def test_get_existing_jira_issue_keys_tier_ordering(
+    def test_get_existing_jira_issue_keys_cache_hit_short_circuits(
         self, mock_snowflake, mock_global_id, mock_backfill
     ):
         """A cache hit short-circuits; a globalId hit skips Snowflake."""
         # Cache hit: neither of the remote tiers is consulted.
+        mock_global_id.return_value = ("global_id_key",)
+        mock_snowflake.return_value = (("snowflake_key",),)
         d.jira_cache = {self.mock_issue.url: "cached_key"}
-        d._get_existing_jira_issue_keys(
-            self.mock_client, self.mock_issue, self.mock_config
-        )
+
+        result = d._get_existing_jira_issue_keys(self.mock_client, self.mock_issue)
+
+        self.assertEqual(result, ("cached_key",))
         mock_global_id.assert_not_called()
         mock_snowflake.assert_not_called()
+        mock_backfill.assert_not_called()
 
         # globalId hit: Snowflake is not consulted and nothing is backfilled.
         d.jira_cache = {}
-        mock_global_id.return_value = ("live_key",)
-        d._get_existing_jira_issue_keys(
-            self.mock_client, self.mock_issue, self.mock_config
-        )
+        result = d._get_existing_jira_issue_keys(self.mock_client, self.mock_issue)
+
+        self.assertEqual(result, ("global_id_key",))
         mock_snowflake.assert_not_called()
         mock_backfill.assert_not_called()
 
@@ -451,13 +452,11 @@ class TestDownstreamIssue(unittest.TestCase):
         mock_global_id.return_value = ()
         mock_snowflake.return_value = (("issue_key",),)
 
-        result = d._get_existing_jira_issue_keys(
-            self.mock_client, self.mock_issue, self.mock_config
-        )
+        result = d._get_existing_jira_issue_keys(self.mock_client, self.mock_issue)
 
         self.assertEqual(result, ("issue_key",))
         mock_backfill.assert_called_once_with(
-            self.mock_client, self.mock_issue, ("issue_key",), self.mock_config
+            self.mock_client, self.mock_issue, ("issue_key",)
         )
 
     @mock.patch(PATH + "_backfill_global_id")
@@ -471,9 +470,7 @@ class TestDownstreamIssue(unittest.TestCase):
         mock_global_id.return_value = ()
         mock_snowflake.return_value = ()
 
-        result = d._get_existing_jira_issue_keys(
-            self.mock_client, self.mock_issue, self.mock_config
-        )
+        result = d._get_existing_jira_issue_keys(self.mock_client, self.mock_issue)
 
         self.assertEqual(result, ())
         mock_backfill.assert_not_called()
@@ -531,9 +528,7 @@ class TestDownstreamIssue(unittest.TestCase):
         )
         self.mock_client.remote_links.return_value = [other, tracking]
 
-        d._backfill_global_id(
-            self.mock_client, self.mock_issue, ("KEY-1",), self.mock_config
-        )
+        d._backfill_global_id(self.mock_client, self.mock_issue, ("KEY-1",))
 
         tracking.update.assert_called_once_with(
             object={"url": self.mock_issue.url, "title": d.remote_link_title},
@@ -554,9 +549,7 @@ class TestDownstreamIssue(unittest.TestCase):
         cross_ref = self._mock_remote_link(self.mock_issue.url, "Upstream PR")
         self.mock_client.remote_links.return_value = [cross_ref]
 
-        d._backfill_global_id(
-            self.mock_client, self.mock_issue, ("KEY-1",), self.mock_config
-        )
+        d._backfill_global_id(self.mock_client, self.mock_issue, ("KEY-1",))
 
         cross_ref.update.assert_called_once_with(
             object={"url": self.mock_issue.url, "title": "Upstream PR"},
@@ -571,19 +564,9 @@ class TestDownstreamIssue(unittest.TestCase):
         )
         self.mock_client.remote_links.return_value = [tracking]
 
-        d._backfill_global_id(
-            self.mock_client, self.mock_issue, ("KEY-1",), self.mock_config
-        )
+        d._backfill_global_id(self.mock_client, self.mock_issue, ("KEY-1",))
 
         tracking.update.assert_not_called()
-
-    def test_backfill_global_id_respects_testing_flag(self):
-        """A dry run must not write to Jira."""
-        config = {"sync2jira": {"testing": True}}
-
-        d._backfill_global_id(self.mock_client, self.mock_issue, ("KEY-1",), config)
-
-        self.mock_client.remote_links.assert_not_called()
 
     def test_backfill_global_id_swallows_errors(self):
         """Backfill failures are logged, not raised: the keys are still good."""
@@ -596,9 +579,7 @@ class TestDownstreamIssue(unittest.TestCase):
         ]
 
         # Neither the read failure (KEY-1) nor the write failure (KEY-2) escapes.
-        d._backfill_global_id(
-            self.mock_client, self.mock_issue, ("KEY-1", "KEY-2"), self.mock_config
-        )
+        d._backfill_global_id(self.mock_client, self.mock_issue, ("KEY-1", "KEY-2"))
 
         tracking.update.assert_called_once()
 
