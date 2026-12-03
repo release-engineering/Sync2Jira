@@ -435,11 +435,12 @@ def _query_jira_by_global_id(client: jira.client.JIRA, issue: Issue) -> tuple[st
     jql = f'issue in issuesWithRemoteLinksByGlobalId("{issue.url}")'
     try:
         results: ResultList[JIssue] = client.search_issues(jql)
-    except JIRAError:
+    except JIRAError as ex:
         log.warning(
-            "globalId lookup failed for %s with JQL %r; falling back to Snowflake.",
+            "globalId lookup failed for %s with JQL %r; falling back to Snowflake. Error: %s",
             issue.url,
             jql,
+            ex,
         )
         return ()
 
@@ -463,11 +464,12 @@ def _backfill_global_id(
     for key in issue_keys:
         try:
             links = client.remote_links(key)
-        except JIRAError:
+        except JIRAError as ex:
             log.warning(
-                "GLOBALID-BACKFILL-FAILED: cannot read remote links of %s for %s",
+                "GLOBALID-BACKFILL-FAILED: cannot read remote links of %s for %s. Error: %s",
                 key,
                 issue.url,
+                ex,
             )
             continue
 
@@ -485,11 +487,12 @@ def _backfill_global_id(
                     object={"url": issue.url, "title": link_title},
                     globalId=global_id,
                 )
-            except JIRAError:
+            except JIRAError as ex:
                 log.warning(
-                    "GLOBALID-BACKFILL-FAILED: cannot set globalId on %s for %s",
+                    "GLOBALID-BACKFILL-FAILED: cannot set globalId on %s for %s. Error: %s",
                     key,
                     issue.url,
+                    ex,
                 )
             else:
                 log.info("GLOBALID-BACKFILL-OK: %s now carries %s", key, global_id)

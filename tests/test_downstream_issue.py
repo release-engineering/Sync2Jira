@@ -583,6 +583,23 @@ class TestDownstreamIssue(unittest.TestCase):
 
         tracking.update.assert_called_once()
 
+    def test_backfill_global_id_no_links(self):
+        """Backfill gracefully skips keys whose issues have no remote links."""
+        self.mock_issue.url = "https://github.com/org/repo/issues/1"
+        tracking = self._mock_remote_link(self.mock_issue.url, d.remote_link_title)
+        self.mock_client.remote_links.side_effect = [
+            [],  # KEY-1 has no links at all
+            [tracking],  # KEY-2 has the link that needs backfilling
+        ]
+
+        d._backfill_global_id(self.mock_client, self.mock_issue, ("KEY-1", "KEY-2"))
+
+        # The empty list is skipped; the second key's link is backfilled.
+        tracking.update.assert_called_once_with(
+            object={"url": self.mock_issue.url, "title": d.remote_link_title},
+            globalId=self.mock_issue.url,
+        )
+
     def test_attach_link_sets_global_id(self):
         """The upstream tracking link is keyed by its URL."""
         remote_link = {
