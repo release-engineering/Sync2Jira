@@ -23,7 +23,7 @@ import logging
 import operator
 import os
 import re
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Iterable, Optional, Union
 import unicodedata
 
 from dotenv import load_dotenv
@@ -365,7 +365,7 @@ def get_existing_jira_issue(client, issue, config):
     :rtype: JIssue or None
     """
 
-    issue_keys = _get_existing_jira_issue_keys(issue)
+    issue_keys = _get_existing_jira_issue_keys(client, issue)
     if not issue_keys:
         return None
     jql = f"key in ({','.join(issue_keys)})"
@@ -419,24 +419,119 @@ def get_existing_jira_issue(client, issue, config):
     return results[0]
 
 
-def _get_existing_jira_issue_keys(issue: Issue) -> tuple[str, ...]:
+def _query_jira_by_global_id(client: jira.client.JIRA, issue: Issue) -> tuple[str, ...]:
+    """
+    Find downstream Jira issue keys via the tracking link's ``globalId``.
+
+    :param jira.client.JIRA client: JIRA client
+    :param sync2jira.intermediary.Issue issue: Issue object
+    :returns: A tuple of Jira issue keys, empty if no matches are found
+    :rtype: Tuple[str, ...]
+    """
+    if not validate_github_url(issue.url):
+        log.error("Invalid GitHub URL format: %s", issue.url)
+        return ()
+
+    jql = f'issue in issuesWithRemoteLinksByGlobalId("{issue.url}")'
+    try:
+        results: ResultList[JIssue] = client.search_issues(jql)
+    except JIRAError as ex:
+        log.warning(
+            "globalId lookup failed for %s with JQL %r; falling back to Snowflake. Error: %s",
+            issue.url,
+            jql,
+            ex,
+        )
+        return ()
+
+    return tuple(result.key for result in results)
+
+
+def _backfill_global_id(
+    client: jira.client.JIRA, issue: Issue, issue_keys: Iterable[str]
+) -> None:
+    """
+    Set the ``globalId`` on a tracking link which was created without one.
+
+
+    :param jira.client.JIRA client: JIRA client
+    :param sync2jira.intermediary.Issue issue: Issue object
+    :param Iterable[str] issue_keys: Downstream keys resolved from Snowflake
+    :returns: Nothing
+    """
+
+    global_id = issue.url
+    for key in issue_keys:
+        try:
+            links = client.remote_links(key)
+        except JIRAError as ex:
+            log.warning(
+                "GLOBALID-BACKFILL-FAILED: cannot read remote links of %s for %s. Error: %s",
+                key,
+                issue.url,
+                ex,
+            )
+            continue
+
+        for link in links:
+            link_object = getattr(link, "object", None)
+            if getattr(link_object, "url", None) != issue.url:
+                continue
+            if getattr(link, "globalId", None) == global_id:
+                break  # Already migrated; nothing to do.
+            # 'object' is mandatory on the update, so the existing title has to
+            # be echoed back.
+            link_title = getattr(link_object, "title", remote_link_title)
+            try:
+                link.update(
+                    object={"url": issue.url, "title": link_title},
+                    globalId=global_id,
+                )
+            except JIRAError as ex:
+                log.warning(
+                    "GLOBALID-BACKFILL-FAILED: cannot set globalId on %s for %s. Error: %s",
+                    key,
+                    issue.url,
+                    ex,
+                )
+            else:
+                log.info("GLOBALID-BACKFILL-OK: %s now carries %s", key, global_id)
+            break
+
+
+def _get_existing_jira_issue_keys(
+    client: jira.client.JIRA, issue: Issue
+) -> tuple[str, ...]:
     """
     Retrieve downstream Jira issue keys corresponding to a given upstream issue.
 
-    The function first checks the local cache; if no cached result is found,
-    it queries Snowflake. Returns empty tuple if no matches are found.
+    Three tiers are consulted in order of freshness and cost: the in-process
+    cache, the tracking link's globalId, and finally the Snowflake mart.  A hit
+    on the last tier backfills the globalId so that subsequent lookups -- after
+    a restart has emptied the cache, say -- are answered by the second tier.
+    Returns an empty tuple if no matches are found.
 
+    :param jira.client.JIRA client: JIRA client
     :param sync2jira.intermediary.Issue issue: Issue object
     :returns: A tuple of Jira issue keys, empty if no matches are found
     :rtype: Tuple[str, ...]
     """
     if result := jira_cache.get(issue.url):
-        issue_keys = (result,)
-    else:
-        results = execute_snowflake_query(issue)
-        if not results:
-            return ()
-        issue_keys = tuple(row[0] for row in results)
+        return (result,)
+
+    if issue_keys := _query_jira_by_global_id(client, issue):
+        return issue_keys
+
+    results = execute_snowflake_query(issue)
+    if not results:
+        return ()
+    issue_keys = tuple(row[0] for row in results)
+
+    # Signals how much work the Snowflake tier is still doing; once this stops
+    # appearing for issues created after globalId support shipped, the mart can
+    # be retired.
+    log.info("GLOBALID-MISS: Snowflake resolved %s to %s", issue.url, issue_keys)
+    _backfill_global_id(client, issue, issue_keys)
 
     return issue_keys
 
@@ -620,8 +715,15 @@ def attach_link(client, downstream, remote_link):
     # query.
     client._applicationlinks = []  # pylint: disable=protected-access
 
+    # Every link is keyed by its URL so that `_query_jira_by_global_id()` can
+    # find it.  Note that this includes the "[PR] ..." cross-reference links
+    # attached by downstream_pr, so a lookup for a PR URL can return both the
+    # ticket created for the PR and any ticket which merely references it; see
+    # `_filter_downstream_issues()` for how that is narrowed back down.
+    global_id = remote_link["url"]
+
     # Add the link.
-    client.add_remote_link(downstream.id, remote_link)
+    client.add_remote_link(downstream.id, remote_link, globalId=global_id)
 
     # Finally, after we've added the link, we have to edit the issue so that it
     # gets re-indexed; otherwise our searches won't work.  Also, handle some
