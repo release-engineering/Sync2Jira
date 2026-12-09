@@ -3,5 +3,8 @@
   "updateNotScheduled": false,
   "schedule": [
     "after 5pm on sunday"
-  ]
+  ],
+  "github-actions": {
+    "enabled": false
+  }
 }
